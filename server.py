@@ -2,16 +2,17 @@ import hashlib
 import hmac
 import json
 import os
-import sqlite3
 import time
 from urllib.parse import parse_qsl
 
+import psycopg
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
+from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-DB_PATH = os.environ.get("DB_PATH", "game.db")
+DATABASE_URL = os.environ["DATABASE_URL"]
 
 MAX_ENERGY = 500
 REGEN_PER_SEC = 1.0
@@ -23,21 +24,20 @@ app = FastAPI()
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    # prepare_threshold=None keeps this working with Supabase's connection pooler
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, prepare_threshold=None)
 
 
 with db() as c:
     c.execute(
         """CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             name TEXT,
-            points INTEGER DEFAULT 0,
-            energy REAL DEFAULT 500,
-            updated REAL,
+            points BIGINT DEFAULT 0,
+            energy DOUBLE PRECISION DEFAULT 500,
+            updated DOUBLE PRECISION,
             tap_power INTEGER DEFAULT 1,
-            referrer INTEGER
+            referrer BIGINT
         )"""
     )
 
@@ -64,7 +64,9 @@ def upgrade_cost(power: int) -> int:
 
 def get_state(conn, user, start_param=None):
     now = time.time()
-    row = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM users WHERE id=%s FOR UPDATE", (user["id"],)
+    ).fetchone()
 
     if row is None:
         ref = None
@@ -76,16 +78,19 @@ def get_state(conn, user, start_param=None):
             if (
                 candidate
                 and candidate != user["id"]
-                and conn.execute("SELECT 1 FROM users WHERE id=?", (candidate,)).fetchone()
+                and conn.execute("SELECT 1 FROM users WHERE id=%s", (candidate,)).fetchone()
             ):
                 ref = candidate
-        conn.execute(
-            "INSERT INTO users(id,name,points,energy,updated,referrer) VALUES(?,?,?,?,?,?)",
+        cur = conn.execute(
+            """INSERT INTO users(id,name,points,energy,updated,referrer)
+               VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
             (user["id"], user.get("first_name", "Player"), REF_BONUS if ref else 0, MAX_ENERGY, now, ref),
         )
-        if ref:
-            conn.execute("UPDATE users SET points=points+? WHERE id=?", (REF_BONUS, ref))
-        row = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+        if cur.rowcount == 1 and ref:
+            conn.execute("UPDATE users SET points=points+%s WHERE id=%s", (REF_BONUS, ref))
+        row = conn.execute(
+            "SELECT * FROM users WHERE id=%s FOR UPDATE", (user["id"],)
+        ).fetchone()
 
     energy = min(MAX_ENERGY, row["energy"] + (now - row["updated"]) * REGEN_PER_SEC)
     return row, energy, now
@@ -93,7 +98,7 @@ def get_state(conn, user, start_param=None):
 
 def public(row, energy):
     return {
-        "points": row["points"],
+        "points": int(row["points"]),
         "energy": int(energy),
         "max": MAX_ENERGY,
         "power": row["tap_power"],
@@ -107,7 +112,7 @@ def me(x_init_data: str = Header(...)):
     user, start_param = verify_init_data(x_init_data)
     with db() as conn:
         row, energy, now = get_state(conn, user, start_param)
-        conn.execute("UPDATE users SET energy=?, updated=? WHERE id=?", (energy, now, row["id"]))
+        conn.execute("UPDATE users SET energy=%s, updated=%s WHERE id=%s", (energy, now, row["id"]))
         return public(row, energy)
 
 
@@ -123,12 +128,11 @@ def tap(body: Tap, x_init_data: str = Header(...)):
         row, energy, now = get_state(conn, user)
         n = min(count, int(energy))  # each tap costs 1 energy
         energy -= n
-        points = row["points"] + n * row["tap_power"]
         conn.execute(
-            "UPDATE users SET points=?, energy=?, updated=? WHERE id=?",
-            (points, energy, now, row["id"]),
+            "UPDATE users SET points=points+%s, energy=%s, updated=%s WHERE id=%s",
+            (n * row["tap_power"], energy, now, row["id"]),
         )
-        row = conn.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id=%s", (row["id"],)).fetchone()
         return public(row, energy)
 
 
@@ -143,10 +147,10 @@ def upgrade(x_init_data: str = Header(...)):
         if row["points"] < cost:
             raise HTTPException(400, "Not enough points")
         conn.execute(
-            "UPDATE users SET points=points-?, tap_power=tap_power+1, energy=?, updated=? WHERE id=?",
+            "UPDATE users SET points=points-%s, tap_power=tap_power+1, energy=%s, updated=%s WHERE id=%s",
             (cost, energy, now, row["id"]),
         )
-        row = conn.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id=%s", (row["id"],)).fetchone()
         return public(row, energy)
 
 
@@ -155,10 +159,9 @@ def leaderboard(x_init_data: str = Header(...)):
     verify_init_data(x_init_data)
     with db() as conn:
         rows = conn.execute("SELECT name, points FROM users ORDER BY points DESC LIMIT 10").fetchall()
-        return [{"name": r["name"], "points": r["points"]} for r in rows]
+        return [{"name": r["name"], "points": int(r["points"])} for r in rows]
 
 
 @app.get("/")
 def index():
     return FileResponse("static/index.html")
-
