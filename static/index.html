@@ -1,0 +1,188 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Tap Game</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #111111);
+    --hint: var(--tg-theme-hint-color, #777777);
+    --btn: var(--tg-theme-button-color, #2481cc);
+    --btn-text: var(--tg-theme-button-text-color, #ffffff);
+    --card: var(--tg-theme-secondary-bg-color, #f1f1f1);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  body {
+    margin: 0; padding: 16px; min-height: 100vh;
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+    overflow-x: hidden;
+  }
+  #points { font-size: 44px; font-weight: 700; margin-top: 8px; }
+  #sub { color: var(--hint); font-size: 14px; margin-top: -10px; }
+  #coin {
+    width: 220px; height: 220px; border-radius: 50%; border: 0;
+    background: radial-gradient(circle at 35% 30%, #ffe27a, #f2a900 70%);
+    box-shadow: 0 8px 0 #b97f00, 0 14px 24px rgba(0,0,0,.25);
+    font-size: 84px; cursor: pointer; transition: transform .06s, box-shadow .06s;
+    touch-action: manipulation;
+  }
+  #coin:active, #coin.down { transform: translateY(6px); box-shadow: 0 2px 0 #b97f00, 0 6px 12px rgba(0,0,0,.25); }
+  .bar { width: 100%; max-width: 360px; }
+  .bar-label { display: flex; justify-content: space-between; font-size: 13px; color: var(--hint); margin-bottom: 4px; }
+  .track { height: 10px; background: var(--card); border-radius: 6px; overflow: hidden; }
+  #fill { height: 100%; width: 100%; background: var(--btn); transition: width .15s; }
+  .row { display: flex; gap: 10px; width: 100%; max-width: 360px; }
+  button.act {
+    flex: 1; padding: 12px; border: 0; border-radius: 10px;
+    background: var(--btn); color: var(--btn-text); font-size: 15px; font-weight: 600;
+  }
+  button.act:disabled { opacity: .45; }
+  #board { width: 100%; max-width: 360px; background: var(--card); border-radius: 12px; padding: 10px 14px; font-size: 14px; }
+  #board h3 { margin: 4px 0 8px; font-size: 15px; }
+  .lb { display: flex; justify-content: space-between; padding: 4px 0; }
+  .float { position: fixed; pointer-events: none; font-weight: 700; font-size: 22px; animation: up .7s ease-out forwards; }
+  @keyframes up { to { transform: translateY(-70px); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .float { animation-duration: .01s; } }
+</style>
+</head>
+<body>
+  <div id="points">0</div>
+  <div id="sub">points</div>
+
+  <button id="coin" aria-label="Tap to earn points">🪙</button>
+
+  <div class="bar">
+    <div class="bar-label"><span>Energy</span><span id="energyText">0 / 0</span></div>
+    <div class="track"><div id="fill"></div></div>
+  </div>
+
+  <div class="row">
+    <button class="act" id="upgrade">Upgrade</button>
+    <button class="act" id="invite">Invite friends</button>
+  </div>
+
+  <div id="board"><h3>Top players</h3><div id="lbList">Loading…</div></div>
+
+<script>
+  // Set this to your Mini App direct link from BotFather (/newapp), e.g. https://t.me/MyBot/play
+  const APP_LINK = "https://t.me/YOUR_BOT/YOUR_APP";
+
+  const tg = window.Telegram.WebApp;
+  tg.ready();
+  tg.expand();
+
+  const headers = { "Content-Type": "application/json", "X-Init-Data": tg.initData };
+  let s = { points: 0, energy: 0, max: 500, power: 1, cost: 100, id: 0 };
+  let pending = 0;
+
+  const $ = (id) => document.getElementById(id);
+
+  async function api(path, method = "GET", body) {
+    const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    if (!res.ok) throw new Error(res.status);
+    return res.json();
+  }
+
+  function render() {
+    $("points").textContent = s.points.toLocaleString();
+    $("energyText").textContent = Math.floor(s.energy) + " / " + s.max;
+    $("fill").style.width = (s.energy / s.max * 100) + "%";
+    const up = $("upgrade");
+    if (s.cost === null) { up.textContent = "Max level"; up.disabled = true; }
+    else { up.textContent = "Upgrade +" + (s.power + 1) + " (" + s.cost + ")"; up.disabled = s.points < s.cost; }
+  }
+
+  function applyServer(data) {
+    s = data;
+    // keep taps that haven't been sent yet
+    s.points += pending * s.power;
+    s.energy = Math.max(0, s.energy - pending);
+    render();
+  }
+
+  function floatText(x, y) {
+    const el = document.createElement("div");
+    el.className = "float";
+    el.textContent = "+" + s.power;
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 700);
+  }
+
+  function doTap(x, y) {
+    if (s.energy < 1) return;
+    s.energy -= 1;
+    s.points += s.power;
+    pending += 1;
+    floatText(x, y);
+    if (tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+    render();
+  }
+
+  // pointerdown handles multi-touch taps on phones
+  $("coin").addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    $("coin").classList.add("down");
+    doTap(e.clientX - 10, e.clientY - 30);
+  });
+  ["pointerup", "pointerleave", "pointercancel"].forEach((ev) =>
+    $("coin").addEventListener(ev, () => $("coin").classList.remove("down"))
+  );
+
+  // send taps to the server in batches
+  setInterval(async () => {
+    if (pending === 0) return;
+    const n = pending;
+    pending = 0;
+    try { applyServer(await api("/api/tap", "POST", { count: n })); }
+    catch (e) { pending += n; }
+  }, 600);
+
+  // energy refills locally between syncs (server is the source of truth)
+  setInterval(() => { if (s.energy < s.max) { s.energy = Math.min(s.max, s.energy + 1); render(); } }, 1000);
+
+  $("upgrade").addEventListener("click", async () => {
+    try { applyServer(await api("/api/upgrade", "POST")); loadBoard(); }
+    catch (e) { tg.showAlert("Not enough points."); }
+  });
+
+  $("invite").addEventListener("click", () => {
+    const link = APP_LINK + "?startapp=ref_" + s.id;
+    const text = "Join me and earn points! You both get 1000 bonus points.";
+    tg.openTelegramLink("https://t.me/share/url?url=" + encodeURIComponent(link) + "&text=" + encodeURIComponent(text));
+  });
+
+  async function loadBoard() {
+    try {
+      const rows = await api("/api/leaderboard");
+      const list = $("lbList");
+      list.textContent = "";
+      rows.forEach((r, i) => {
+        const div = document.createElement("div");
+        div.className = "lb";
+        const name = document.createElement("span");
+        name.textContent = (i + 1) + ". " + r.name; // textContent avoids HTML injection from names
+        const pts = document.createElement("span");
+        pts.textContent = r.points.toLocaleString();
+        div.append(name, pts);
+        list.appendChild(div);
+      });
+    } catch (e) { $("lbList").textContent = "Could not load."; }
+  }
+
+  (async () => {
+    try { s = await api("/api/me"); render(); }
+    catch (e) { document.body.insertAdjacentText("afterbegin", "Open this game from Telegram."); }
+    loadBoard();
+    setInterval(loadBoard, 30000);
+  })();
+</script>
+</body>
+</html>
