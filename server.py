@@ -346,4 +346,4 @@ def leaderboard(x_init_data: str = Header(...)):
 
 @app.get("/")
 def index():
-    return FileResponse("static/index.html")
+    return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
